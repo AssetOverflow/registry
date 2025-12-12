@@ -6,12 +6,23 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/registry/internal/config"
 	apiv0 "github.com/modelcontextprotocol/registry/pkg/api/v0"
 	"github.com/modelcontextprotocol/registry/pkg/model"
+)
+
+// Server name validation patterns
+var (
+	// Component patterns for namespace and name parts
+	namespacePattern = `[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]`
+	namePartPattern  = `[a-zA-Z0-9][a-zA-Z0-9._-]*[a-zA-Z0-9]`
+
+	// Compiled regexes
+	namespaceRegex  = regexp.MustCompile(`^` + namespacePattern + `$`)
+	namePartRegex   = regexp.MustCompile(`^` + namePartPattern + `$`)
+	serverNameRegex = regexp.MustCompile(`^` + namespacePattern + `/` + namePartPattern + `$`)
 )
 
 // Regexes to detect semver range syntaxes
@@ -41,6 +52,16 @@ var (
 )
 
 func ValidateServerJSON(serverJSON *apiv0.ServerJSON) error {
+	// Validate schema version is provided and supported
+	// Note: Schema field is also marked as required in the ServerJSON struct definition
+	// for API-level validation and documentation
+	if serverJSON.Schema == "" {
+		return fmt.Errorf("$schema field is required")
+	}
+	if !strings.Contains(serverJSON.Schema, model.CurrentSchemaVersion) {
+		return fmt.Errorf("schema version %s is not supported. Please use schema version %s", serverJSON.Schema, model.CurrentSchemaVersion)
+	}
+
 	// Validate server name exists and format
 	if _, err := parseServerName(*serverJSON); err != nil {
 		return err
@@ -52,12 +73,22 @@ func ValidateServerJSON(serverJSON *apiv0.ServerJSON) error {
 	}
 
 	// Validate repository
-	if err := validateRepository(&serverJSON.Repository); err != nil {
+	if err := validateRepository(serverJSON.Repository); err != nil {
 		return err
 	}
 
 	// Validate website URL if provided
 	if err := validateWebsiteURL(serverJSON.WebsiteURL); err != nil {
+		return err
+	}
+
+	// Validate title if provided
+	if err := validateTitle(serverJSON.Title); err != nil {
+		return err
+	}
+
+	// Validate icons if provided
+	if err := validateIcons(serverJSON.Icons); err != nil {
 		return err
 	}
 
@@ -76,22 +107,12 @@ func ValidateServerJSON(serverJSON *apiv0.ServerJSON) error {
 		}
 	}
 
-	// Validate reverse-DNS namespace matching for remote URLs
-	if err := validateRemoteNamespaceMatch(*serverJSON); err != nil {
-		return err
-	}
-
-	// Validate reverse-DNS namespace matching for website URL
-	if err := validateWebsiteURLNamespaceMatch(*serverJSON); err != nil {
-		return err
-	}
-
 	return nil
 }
 
 func validateRepository(obj *model.Repository) error {
-	// Skip validation for empty repository (optional field)
-	if obj.URL == "" && obj.Source == "" {
+	// Skip validation if repository is nil or empty (optional field)
+	if obj == nil || (obj.URL == "" && obj.Source == "") {
 		return nil
 	}
 
@@ -118,17 +139,67 @@ func validateWebsiteURL(websiteURL string) error {
 	// Parse the URL to ensure it's valid
 	parsedURL, err := url.Parse(websiteURL)
 	if err != nil {
-		return fmt.Errorf("invalid website URL: %w", err)
+		return fmt.Errorf("invalid websiteUrl: %w", err)
 	}
 
 	// Ensure it's an absolute URL with valid scheme
 	if !parsedURL.IsAbs() {
-		return fmt.Errorf("website URL must be absolute (include scheme): %s", websiteURL)
+		return fmt.Errorf("websiteUrl must be absolute (include scheme): %s", websiteURL)
 	}
 
-	// Only allow HTTP/HTTPS schemes for security
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return fmt.Errorf("website URL must use http or https scheme: %s", websiteURL)
+	// Only allow HTTPS scheme for security
+	if parsedURL.Scheme != SchemeHTTPS {
+		return fmt.Errorf("websiteUrl must use https scheme: %s", websiteURL)
+	}
+
+	return nil
+}
+
+func validateTitle(title string) error {
+	// Skip validation if title is not provided (optional field)
+	if title == "" {
+		return nil
+	}
+
+	// Check that title is not only whitespace
+	if strings.TrimSpace(title) == "" {
+		return fmt.Errorf("title cannot be only whitespace")
+	}
+
+	return nil
+}
+
+func validateIcons(icons []model.Icon) error {
+	// Skip validation if no icons are provided (optional field)
+	if len(icons) == 0 {
+		return nil
+	}
+
+	// Validate each icon
+	for i, icon := range icons {
+		if err := validateIcon(&icon); err != nil {
+			return fmt.Errorf("invalid icon at index %d: %w", i, err)
+		}
+	}
+
+	return nil
+}
+
+func validateIcon(icon *model.Icon) error {
+	// Parse the URL to ensure it's valid
+	parsedURL, err := url.Parse(icon.Src)
+	if err != nil {
+		return fmt.Errorf("invalid icon src URL: %w", err)
+	}
+
+	// Ensure it's an absolute URL
+	if !parsedURL.IsAbs() {
+		return fmt.Errorf("icon src must be an absolute URL (include scheme): %s", icon.Src)
+	}
+
+	// Only allow HTTPS scheme for security (no HTTP or data: URIs)
+	if parsedURL.Scheme != SchemeHTTPS {
+		return fmt.Errorf("icon src must use https scheme (got %s): %s", parsedURL.Scheme, icon.Src)
 	}
 
 	return nil
@@ -292,6 +363,20 @@ func collectAvailableVariables(pkg *model.Package) []string {
 	return variables
 }
 
+// collectRemoteTransportVariables extracts available variable names from a remote transport
+func collectRemoteTransportVariables(transport *model.Transport) []string {
+	var variables []string
+
+	// Add variable names from the Variables map
+	for variableName := range transport.Variables {
+		if variableName != "" {
+			variables = append(variables, variableName)
+		}
+	}
+
+	return variables
+}
+
 // validatePackageTransport validates a package's transport with templating support
 func validatePackageTransport(transport *model.Transport, availableVariables []string) error {
 	// Validate transport type is supported
@@ -308,14 +393,14 @@ func validatePackageTransport(transport *model.Transport, availableVariables []s
 			return fmt.Errorf("url is required for %s transport type", transport.Type)
 		}
 		// Validate URL format with template variable support
-		if !IsValidTemplatedURL(transport.URL, availableVariables, true) {
+		if !IsValidTemplatedURL(transport.URL, availableVariables) {
 			// Check if it's a template variable issue or basic URL issue
 			templateVars := extractTemplateVariables(transport.URL)
 			if len(templateVars) > 0 {
 				return fmt.Errorf("%w: template variables in URL %s reference undefined variables. Available variables: %v",
-					ErrInvalidRemoteURL, transport.URL, availableVariables)
+					ErrInvalidPackageTransportURL, transport.URL, availableVariables)
 			}
-			return fmt.Errorf("%w: %s", ErrInvalidRemoteURL, transport.URL)
+			return fmt.Errorf("%w: %s", ErrInvalidPackageTransportURL, transport.URL)
 		}
 		return nil
 	default:
@@ -323,7 +408,7 @@ func validatePackageTransport(transport *model.Transport, availableVariables []s
 	}
 }
 
-// validateRemoteTransport validates a remote transport (no templating allowed)
+// validateRemoteTransport validates a remote transport with optional templating
 func validateRemoteTransport(obj *model.Transport) error {
 	// Validate transport type is supported - remotes only support streamable-http and sse
 	switch obj.Type {
@@ -332,7 +417,22 @@ func validateRemoteTransport(obj *model.Transport) error {
 		if obj.URL == "" {
 			return fmt.Errorf("url is required for %s transport type", obj.Type)
 		}
-		// Validate URL format (no templates allowed for remotes, no localhost)
+
+		// Collect available variables from the transport's Variables field
+		availableVariables := collectRemoteTransportVariables(obj)
+
+		// Validate URL format with template variable support
+		if !IsValidTemplatedURL(obj.URL, availableVariables) {
+			// Check if it's a template variable issue or basic URL issue
+			templateVars := extractTemplateVariables(obj.URL)
+			if len(templateVars) > 0 {
+				return fmt.Errorf("%w: template variables in URL %s reference undefined variables. Available variables: %v",
+					ErrInvalidRemoteURL, obj.URL, availableVariables)
+			}
+			return fmt.Errorf("%w: %s", ErrInvalidRemoteURL, obj.URL)
+		}
+
+		// Additional check: reject localhost URLs for remotes (like the old IsValidRemoteURL did)
 		if !IsValidRemoteURL(obj.URL) {
 			return fmt.Errorf("%w: %s", ErrInvalidRemoteURL, obj.URL)
 		}
@@ -343,7 +443,7 @@ func validateRemoteTransport(obj *model.Transport) error {
 }
 
 // ValidatePublishRequest validates a complete publish request including extensions
-func ValidatePublishRequest(req apiv0.ServerJSON, cfg *config.Config) error {
+func ValidatePublishRequest(ctx context.Context, req apiv0.ServerJSON, cfg *config.Config) error {
 	// Validate publisher extensions in _meta
 	if err := validatePublisherExtensions(req); err != nil {
 		return err
@@ -354,9 +454,8 @@ func ValidatePublishRequest(req apiv0.ServerJSON, cfg *config.Config) error {
 		return err
 	}
 
-	// Validate registry ownership for all packages if validation is enabled and server is not deleted
-	if cfg.EnableRegistryValidation && req.Status != model.StatusDeleted {
-		ctx := context.Background()
+	// Validate registry ownership for all packages if validation is enabled
+	if cfg.EnableRegistryValidation {
 		for i, pkg := range req.Packages {
 			if err := ValidatePackage(ctx, pkg, req.Name); err != nil {
 				return fmt.Errorf("registry validation failed for package %d (%s): %w", i, pkg.Identifier, err)
@@ -381,12 +480,8 @@ func validatePublisherExtensions(req apiv0.ServerJSON) error {
 		}
 	}
 
-	if req.Meta != nil {
-		// Validate that only publisher-provided data is allowed in _meta during publish (no official registry metadata should be present)
-		if req.Meta.Official != nil {
-			return fmt.Errorf("official registry metadata '_meta.io.modelcontextprotocol.registry/official' is not allowed during publish")
-		}
-	}
+	// Note: ServerJSON._meta only contains PublisherProvided data
+	// Official registry metadata is handled separately in the response structure
 
 	return nil
 }
@@ -402,106 +497,33 @@ func parseServerName(serverJSON apiv0.ServerJSON) (string, error) {
 		return "", fmt.Errorf("server name must be in format 'dns-namespace/name' (e.g., 'com.example.api/server')")
 	}
 
+	// Check for multiple slashes - reject if found
+	slashCount := strings.Count(name, "/")
+	if slashCount > 1 {
+		return "", ErrMultipleSlashesInServerName
+	}
+
+	// Split and check for empty parts
 	parts := strings.SplitN(name, "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", fmt.Errorf("server name must be in format 'dns-namespace/name' with non-empty namespace and name parts")
 	}
 
-	return name, nil
-}
+	// Validate name format using regex
+	if !serverNameRegex.MatchString(name) {
+		namespace := parts[0]
+		serverName := parts[1]
 
-// validateRemoteNamespaceMatch validates that remote URLs match the reverse-DNS namespace
-func validateRemoteNamespaceMatch(serverJSON apiv0.ServerJSON) error {
-	namespace := serverJSON.Name
-
-	for _, remote := range serverJSON.Remotes {
-		if err := validateRemoteURLMatchesNamespace(remote.URL, namespace); err != nil {
-			return fmt.Errorf("remote URL %s does not match namespace %s: %w", remote.URL, namespace, err)
+		// Check which part is invalid for a better error message
+		if !namespaceRegex.MatchString(namespace) {
+			return "", fmt.Errorf("%w: namespace '%s' is invalid. Namespace must start and end with alphanumeric characters, and may contain dots and hyphens in the middle", ErrInvalidServerNameFormat, namespace)
 		}
+		if !namePartRegex.MatchString(serverName) {
+			return "", fmt.Errorf("%w: name '%s' is invalid. Name must start and end with alphanumeric characters, and may contain dots, underscores, and hyphens in the middle", ErrInvalidServerNameFormat, serverName)
+		}
+		// Fallback in case both somehow pass individually but not together
+		return "", fmt.Errorf("%w: invalid format for '%s'", ErrInvalidServerNameFormat, name)
 	}
 
-	return nil
-}
-
-// validateWebsiteURLNamespaceMatch validates that website URL matches the reverse-DNS namespace
-func validateWebsiteURLNamespaceMatch(serverJSON apiv0.ServerJSON) error {
-	// Skip validation if website URL is not provided
-	if serverJSON.WebsiteURL == "" {
-		return nil
-	}
-
-	namespace := serverJSON.Name
-	if err := validateRemoteURLMatchesNamespace(serverJSON.WebsiteURL, namespace); err != nil {
-		return fmt.Errorf("website URL %s does not match namespace %s: %w", serverJSON.WebsiteURL, namespace, err)
-	}
-
-	return nil
-}
-
-// validateRemoteURLMatchesNamespace checks if a remote URL's hostname matches the publisher domain from the namespace
-func validateRemoteURLMatchesNamespace(remoteURL, namespace string) error {
-	// Parse the URL to extract the hostname
-	parsedURL, err := url.Parse(remoteURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL format: %w", err)
-	}
-
-	hostname := parsedURL.Hostname()
-	if hostname == "" {
-		return fmt.Errorf("URL must have a valid hostname")
-	}
-
-	// Skip validation for localhost and local development URLs
-	if hostname == "localhost" || strings.HasSuffix(hostname, ".localhost") || hostname == "127.0.0.1" {
-		return nil
-	}
-
-	// Extract publisher domain from reverse-DNS namespace
-	publisherDomain := extractPublisherDomainFromNamespace(namespace)
-	if publisherDomain == "" {
-		return fmt.Errorf("invalid namespace format: cannot extract domain from %s", namespace)
-	}
-
-	// Check if the remote URL hostname matches the publisher domain or is a subdomain
-	if !isValidHostForDomain(hostname, publisherDomain) {
-		return fmt.Errorf("remote URL host %s does not match publisher domain %s", hostname, publisherDomain)
-	}
-
-	return nil
-}
-
-// extractPublisherDomainFromNamespace converts reverse-DNS namespace to normal domain format
-// e.g., "com.example" -> "example.com"
-func extractPublisherDomainFromNamespace(namespace string) string {
-	// Extract the namespace part before the first slash
-	namespacePart := namespace
-	if slashIdx := strings.Index(namespace, "/"); slashIdx != -1 {
-		namespacePart = namespace[:slashIdx]
-	}
-
-	// Split into parts and reverse them to get normal domain format
-	parts := strings.Split(namespacePart, ".")
-	if len(parts) < 2 {
-		return ""
-	}
-
-	// Reverse the parts to convert from reverse-DNS to normal domain
-	slices.Reverse(parts)
-
-	return strings.Join(parts, ".")
-}
-
-// isValidHostForDomain checks if a hostname is the domain or a subdomain of the publisher domain
-func isValidHostForDomain(hostname, publisherDomain string) bool {
-	// Exact match
-	if hostname == publisherDomain {
-		return true
-	}
-
-	// Subdomain match - hostname should end with "." + publisherDomain
-	if strings.HasSuffix(hostname, "."+publisherDomain) {
-		return true
-	}
-
-	return false
+	return name, nil
 }

@@ -2,139 +2,134 @@ package registries
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/modelcontextprotocol/registry/pkg/model"
 )
 
-const (
-	dockerIoAPIBaseURL = "https://registry-1.docker.io"
+var (
+	ErrMissingIdentifierForOCI = errors.New("package identifier is required for OCI packages")
+	ErrUnsupportedRegistry     = errors.New("unsupported OCI registry")
 )
 
-// OCIAuthResponse represents the Docker Hub authentication response
-type OCIAuthResponse struct {
-	Token string `json:"token"`
+// ErrRateLimited is returned when a registry rate limits our requests
+var ErrRateLimited = errors.New("rate limited by registry")
+
+// allowedOCIRegistries defines the list of supported OCI registries.
+// This can be expanded in the future to support additional public registries.
+var allowedOCIRegistries = map[string]bool{
+	// Docker Hub (and its various endpoints)
+	"docker.io":            true,
+	"registry-1.docker.io": true, // Docker Hub API endpoint
+	"index.docker.io":      true, // Docker Hub index
+	// GitHub Container Registry
+	"ghcr.io": true,
+	// Microsoft Container Registry
+	"mcr.microsoft.com": true,
+	// Google Artifact Registry (*.pkg.dev pattern handled in isAllowedRegistry)
+	// Azure Container Registry (*.azurecr.io pattern handled in isAllowedRegistry)
 }
 
-// OCIManifest represents an OCI image manifest
-type OCIManifest struct {
-	Manifests []struct {
-		Digest string `json:"digest"`
-	} `json:"manifests,omitempty"`
-	Config struct {
-		Digest string `json:"digest"`
-	} `json:"config,omitempty"`
-}
-
-// OCIImageConfig represents an OCI image configuration
-type OCIImageConfig struct {
-	Config struct {
-		Labels map[string]string `json:"Labels"`
-	} `json:"config"`
-}
-
-// ValidateOCI validates that an OCI image contains the correct MCP server name annotation
+// ValidateOCI validates that an OCI image contains the correct MCP server name annotation.
+// Supports canonical OCI references including:
+//   - registry/namespace/image:tag
+//   - registry/namespace/image@sha256:digest
+//   - registry/namespace/image:tag@sha256:digest
+//   - namespace/image:tag (defaults to docker.io)
+//
+// Supported registries:
+//   - Docker Hub (docker.io)
+//   - GitHub Container Registry (ghcr.io)
+//   - Google Artifact Registry (*.pkg.dev)
+//   - Microsoft Container Registry (mcr.microsoft.com)
 func ValidateOCI(ctx context.Context, pkg model.Package, serverName string) error {
-	// Set default registry base URL if empty
-	if pkg.RegistryBaseURL == "" {
-		pkg.RegistryBaseURL = model.RegistryURLDocker
+	if pkg.Identifier == "" {
+		return ErrMissingIdentifierForOCI
 	}
 
-	// Validate that the registry base URL matches OCI/Docker exactly
-	if pkg.RegistryBaseURL != model.RegistryURLDocker {
-		return fmt.Errorf("registry type and base URL do not match: '%s' is not valid for registry type '%s'. Expected: %s",
-			pkg.RegistryBaseURL, model.RegistryTypeOCI, model.RegistryURLDocker)
+	// Validate that old format fields are not present
+	if pkg.RegistryBaseURL != "" {
+		return fmt.Errorf("OCI packages must not have 'registryBaseUrl' field - use canonical reference in 'identifier' instead (e.g., 'docker.io/owner/image:1.0.0')")
+	}
+	if pkg.Version != "" {
+		return fmt.Errorf("OCI packages must not have 'version' field - include version in 'identifier' instead (e.g., 'docker.io/owner/image:1.0.0')")
+	}
+	if pkg.FileSHA256 != "" {
+		return fmt.Errorf("OCI packages must not have 'fileSha256' field")
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-
-	// Parse image reference (namespace/repo or repo)
-	namespace, repo, err := parseImageReference(pkg.Identifier)
+	// Parse the OCI reference using go-containerregistry's name package
+	// This handles all the complexity of reference parsing including defaults
+	ref, err := name.ParseReference(pkg.Identifier)
 	if err != nil {
-		return fmt.Errorf("invalid OCI image reference: %w", err)
+		return fmt.Errorf("invalid OCI reference: %w", err)
 	}
 
-	apiBaseURL := pkg.RegistryBaseURL
-	if pkg.RegistryBaseURL == model.RegistryURLDocker {
-		// docker.io is an exceptional registry that was created before standardisation, so needs a custom API base url
-		// https://github.com/containers/image/blob/5e4845dddd57598eb7afeaa6e0f4c76531bd3c91/docker/docker_client.go#L225-L229
-		apiBaseURL = dockerIoAPIBaseURL
+	// Validate that the registry is in the allowlist
+	registry := ref.Context().RegistryStr()
+	if !isAllowedRegistry(registry) {
+		return fmt.Errorf("%w: %s", ErrUnsupportedRegistry, registry)
 	}
 
-	tag := pkg.Version
-	manifestURL := fmt.Sprintf("%s/v2/%s/%s/manifests/%s", apiBaseURL, namespace, repo, tag)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	// Add explicit timeout to prevent hanging on slow registries
+	// Use a new context with timeout to avoid modifying the caller's context
+	timeoutCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	// Fetch the image using anonymous authentication (public images only)
+	// The go-containerregistry library handles:
+	// - OCI auth discovery via WWW-Authenticate headers
+	// - Token negotiation for different registries
+	// - Rate limiting and retries
+	// - Multi-arch manifest resolution
+	img, err := remote.Image(ref, remote.WithAuth(authn.Anonymous), remote.WithContext(timeoutCtx))
 	if err != nil {
-		return fmt.Errorf("failed to create manifest request: %w", err)
-	}
-
-	// Get auth token for docker.io
-	// We only support auth for docker.io, other registries must allow unauthed requests
-	if apiBaseURL == dockerIoAPIBaseURL {
-		token, err := getDockerIoAuthToken(ctx, client, namespace, repo)
-		if err != nil {
-			return fmt.Errorf("failed to authenticate with Docker registry: %w", err)
+		// Check if this is a timeout error
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("OCI image validation timed out after 30 seconds for '%s'. The registry may be slow or unreachable", pkg.Identifier)
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
 
-	req.Header.Set("Accept", "application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json")
-	req.Header.Set("User-Agent", "MCP-Registry-Validator/1.0")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to fetch OCI manifest: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("OCI image '%s/%s:%s' not found (status: %d)", namespace, repo, tag, resp.StatusCode)
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		// Rate limited, skip validation for now
-		log.Printf("Warning: Rate limited when accessing OCI image '%s/%s:%s'. Skipping validation.", namespace, repo, tag)
-		return nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to fetch OCI manifest (status: %d)", resp.StatusCode)
-	}
-
-	var manifest OCIManifest
-	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
-		return fmt.Errorf("failed to parse OCI manifest: %w", err)
-	}
-
-	// Handle multi-arch images by using first manifest
-	var configDigest string
-	if len(manifest.Manifests) > 0 {
-		// This is a multi-arch image, get the specific manifest
-		specificManifest, err := getSpecificManifest(ctx, client, apiBaseURL, namespace, repo, manifest.Manifests[0].Digest)
-		if err != nil {
-			return fmt.Errorf("failed to get specific manifest: %w", err)
+		// Check for specific HTTP status codes
+		var transportErr *transport.Error
+		if errors.As(err, &transportErr) {
+			switch transportErr.StatusCode {
+			case http.StatusTooManyRequests:
+				// Rate limited - skip validation to avoid blocking publishers
+				// This is intentional: we prioritize UX over strict validation during high traffic
+				log.Printf("Skipping OCI validation for %s due to rate limiting", pkg.Identifier)
+				return nil
+			case http.StatusNotFound:
+				return fmt.Errorf("OCI image '%s' does not exist in the registry", pkg.Identifier)
+			case http.StatusUnauthorized, http.StatusForbidden:
+				return fmt.Errorf("OCI image '%s' is private or requires authentication. Only public images are supported", pkg.Identifier)
+			}
 		}
-		configDigest = specificManifest.Config.Digest
-	} else {
-		configDigest = manifest.Config.Digest
+		return fmt.Errorf("failed to fetch OCI image: %w", err)
 	}
 
-	if configDigest == "" {
-		return fmt.Errorf("unable to determine image config digest for '%s/%s:%s'", namespace, repo, tag)
-	}
-
-	// Get image config (contains labels)
-	config, err := getImageConfig(ctx, client, apiBaseURL, namespace, repo, configDigest)
+	// Get the image config which contains labels
+	configFile, err := img.ConfigFile()
 	if err != nil {
 		return fmt.Errorf("failed to get image config: %w", err)
 	}
 
-	mcpName, exists := config.Config.Labels["io.modelcontextprotocol.server.name"]
+	// Validate the MCP server name label
+	if configFile.Config.Labels == nil {
+		return fmt.Errorf("OCI image '%s' is missing required annotation. Add this to your Dockerfile: LABEL io.modelcontextprotocol.server.name=\"%s\"", pkg.Identifier, serverName)
+	}
+
+	mcpName, exists := configFile.Config.Labels["io.modelcontextprotocol.server.name"]
 	if !exists {
-		return fmt.Errorf("OCI image '%s/%s:%s' is missing required annotation. Add this to your Dockerfile: LABEL io.modelcontextprotocol.server.name=\"%s\"", namespace, repo, tag, serverName)
+		return fmt.Errorf("OCI image '%s' is missing required annotation. Add this to your Dockerfile: LABEL io.modelcontextprotocol.server.name=\"%s\"", pkg.Identifier, serverName)
 	}
 
 	if mcpName != serverName {
@@ -144,117 +139,24 @@ func ValidateOCI(ctx context.Context, pkg model.Package, serverName string) erro
 	return nil
 }
 
-func parseImageReference(identifier string) (string, string, error) {
-	parts := strings.Split(identifier, "/")
-	switch len(parts) {
-	case 2:
-		return parts[0], parts[1], nil
-	case 1:
-		return "library", parts[0], nil
-	default:
-		return "", "", fmt.Errorf("invalid image reference: %s", identifier)
-	}
-}
-
-// getDockerIoAuthToken retrieves an authentication token from Docker Hub
-func getDockerIoAuthToken(ctx context.Context, client *http.Client, namespace, repo string) (string, error) {
-	authURL := fmt.Sprintf("https://auth.docker.io/token?service=registry.docker.io&scope=repository:%s/%s:pull", namespace, repo)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, authURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to create auth request: %w", err)
+// isAllowedRegistry checks if the given registry is in the allowlist.
+// It handles registry aliases and wildcard patterns (e.g., *.pkg.dev for Artifact Registry).
+func isAllowedRegistry(registry string) bool {
+	// Direct match
+	if allowedOCIRegistries[registry] {
+		return true
 	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to request auth token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("auth request failed with status %d", resp.StatusCode)
+	// Check for wildcard patterns
+	// Google Artifact Registry: *.pkg.dev (e.g., us-docker.pkg.dev, europe-west1-docker.pkg.dev)
+	if strings.HasSuffix(registry, ".pkg.dev") {
+		return true
 	}
 
-	var authResp OCIAuthResponse
-	if err := json.NewDecoder(resp.Body).Decode(&authResp); err != nil {
-		return "", fmt.Errorf("failed to parse auth response: %w", err)
+	// Azure Container Registry: *.azurecr.io
+	if strings.HasSuffix(registry, ".azurecr.io") {
+		return true
 	}
 
-	return authResp.Token, nil
-}
-
-// getSpecificManifest retrieves a specific manifest for multi-arch images
-func getSpecificManifest(ctx context.Context, client *http.Client, apiBaseURL, namespace, repo, digest string) (*OCIManifest, error) {
-	manifestURL := fmt.Sprintf("%s/v2/%s/%s/manifests/%s", apiBaseURL, namespace, repo, digest)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create specific manifest request: %w", err)
-	}
-
-	// Get auth token for docker.io
-	if apiBaseURL == dockerIoAPIBaseURL {
-		token, err := getDockerIoAuthToken(ctx, client, namespace, repo)
-		if err != nil {
-			return nil, fmt.Errorf("failed to authenticate with Docker registry: %w", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	req.Header.Set("Accept", "application/vnd.oci.image.manifest.v1+json")
-	req.Header.Set("User-Agent", "MCP-Registry-Validator/1.0")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch specific manifest: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("specific manifest not found (status: %d)", resp.StatusCode)
-	}
-
-	var manifest OCIManifest
-	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
-		return nil, fmt.Errorf("failed to parse specific manifest: %w", err)
-	}
-
-	return &manifest, nil
-}
-
-// getImageConfig retrieves the image configuration containing labels
-func getImageConfig(ctx context.Context, client *http.Client, apiBaseURL, namespace, repo, configDigest string) (*OCIImageConfig, error) {
-	configURL := fmt.Sprintf("%s/v2/%s/%s/blobs/%s", apiBaseURL, namespace, repo, configDigest)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, configURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create config request: %w", err)
-	}
-
-	// Get auth token for docker.io
-	if apiBaseURL == dockerIoAPIBaseURL {
-		token, err := getDockerIoAuthToken(ctx, client, namespace, repo)
-		if err != nil {
-			return nil, fmt.Errorf("failed to authenticate with Docker registry: %w", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	req.Header.Set("Accept", "application/vnd.docker.distribution.manifest.v2+json")
-	req.Header.Set("User-Agent", "MCP-Registry-Validator/1.0")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch image config: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("image config not found (status: %d)", resp.StatusCode)
-	}
-
-	var config OCIImageConfig
-	if err := json.NewDecoder(resp.Body).Decode(&config); err != nil {
-		return nil, fmt.Errorf("failed to parse image config: %w", err)
-	}
-
-	return &config, nil
+	return false
 }

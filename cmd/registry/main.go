@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/registry/internal/api"
+	v0 "github.com/modelcontextprotocol/registry/internal/api/handlers/v0"
 	"github.com/modelcontextprotocol/registry/internal/config"
 	"github.com/modelcontextprotocol/registry/internal/database"
 	"github.com/modelcontextprotocol/registry/internal/importer"
@@ -39,7 +40,7 @@ func main() {
 
 	// Show version information if requested
 	if *showVersion {
-		log.Printf("MCP Registry v%s\n", Version)
+		log.Printf("MCP Registry %s\n", Version)
 		log.Printf("Git commit: %s\n", GitCommit)
 		log.Printf("Build time: %s\n", BuildTime)
 		return
@@ -56,35 +57,25 @@ func main() {
 	// Initialize configuration
 	cfg := config.NewConfig()
 
-	// Initialize services based on environment
-	switch cfg.DatabaseType {
-	case config.DatabaseTypeMemory:
-		db = database.NewMemoryDB()
-	case config.DatabaseTypePostgreSQL:
-		// Use PostgreSQL for real registry service
-		// Create a context with timeout for PostgreSQL connection
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	// Create a context with timeout for PostgreSQL connection
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
-		// Connect to PostgreSQL
-		db, err = database.NewPostgreSQL(ctx, cfg.DatabaseURL)
-		if err != nil {
-			log.Printf("Failed to connect to PostgreSQL: %v", err)
-			return
-		}
-
-		// Store the PostgreSQL instance for later cleanup
-		defer func() {
-			if err := db.Close(); err != nil {
-				log.Printf("Error closing PostgreSQL connection: %v", err)
-			} else {
-				log.Println("PostgreSQL connection closed successfully")
-			}
-		}()
-	default:
-		log.Printf("Invalid database type: %s; supported types: %s, %s", cfg.DatabaseType, config.DatabaseTypeMemory, config.DatabaseTypePostgreSQL)
+	// Connect to PostgreSQL
+	db, err = database.NewPostgreSQL(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Printf("Failed to connect to PostgreSQL: %v", err)
 		return
 	}
+
+	// Store the PostgreSQL instance for later cleanup
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Printf("Error closing PostgreSQL connection: %v", err)
+		} else {
+			log.Println("PostgreSQL connection closed successfully")
+		}
+	}()
 
 	registryService = service.NewRegistryService(db, cfg)
 
@@ -94,11 +85,9 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
-		importerService := importer.NewService(db)
+		importerService := importer.NewService(registryService)
 		if err := importerService.ImportFromPath(ctx, cfg.SeedFrom); err != nil {
 			log.Printf("Failed to import seed data: %v", err)
-		} else {
-			log.Println("Data import completed successfully")
 		}
 	}
 
@@ -114,8 +103,15 @@ func main() {
 		}
 	}()
 
+	// Prepare version information
+	versionInfo := &v0.VersionBody{
+		Version:   Version,
+		GitCommit: GitCommit,
+		BuildTime: BuildTime,
+	}
+
 	// Initialize HTTP server
-	server := api.NewServer(cfg, registryService, metrics)
+	server := api.NewServer(cfg, registryService, metrics, versionInfo)
 
 	// Start server in a goroutine so it doesn't block signal handling
 	go func() {

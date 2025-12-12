@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/registry/internal/config"
 	"github.com/modelcontextprotocol/registry/internal/database"
 	"github.com/modelcontextprotocol/registry/internal/validators"
 	apiv0 "github.com/modelcontextprotocol/registry/pkg/api/v0"
+	"github.com/modelcontextprotocol/registry/pkg/model"
 )
 
 const maxServerVersionsPerServer = 10000
@@ -29,159 +30,154 @@ func NewRegistryService(db database.Database, cfg *config.Config) RegistryServic
 	}
 }
 
-// List returns registry entries with cursor-based pagination and optional filtering
-func (s *registryServiceImpl) List(filter *database.ServerFilter, cursor string, limit int) ([]apiv0.ServerJSON, string, error) {
-	// Create a timeout context for the database operation
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
+// ListServers returns registry entries with cursor-based pagination and optional filtering
+func (s *registryServiceImpl) ListServers(ctx context.Context, filter *database.ServerFilter, cursor string, limit int) ([]*apiv0.ServerResponse, string, error) {
 	// If limit is not set or negative, use a default limit
 	if limit <= 0 {
 		limit = 30
 	}
 
 	// Use the database's ListServers method with pagination and filtering
-	serverRecords, nextCursor, err := s.db.List(ctx, filter, cursor, limit)
+	serverRecords, nextCursor, err := s.db.ListServers(ctx, nil, filter, cursor, limit)
 	if err != nil {
 		return nil, "", err
 	}
 
-	// Return ServerJSONs directly
-	result := make([]apiv0.ServerJSON, len(serverRecords))
-	for i, record := range serverRecords {
-		result[i] = *record
-	}
-
-	return result, nextCursor, nil
+	return serverRecords, nextCursor, nil
 }
 
-// GetByID retrieves a specific server by its registry metadata ID in flattened format
-func (s *registryServiceImpl) GetByID(id string) (*apiv0.ServerJSON, error) {
-	// Create a timeout context for the database operation
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	serverRecord, err := s.db.GetByID(ctx, id)
+// GetServerByName retrieves the latest version of a server by its server name
+func (s *registryServiceImpl) GetServerByName(ctx context.Context, serverName string) (*apiv0.ServerResponse, error) {
+	serverRecord, err := s.db.GetServerByName(ctx, nil, serverName)
 	if err != nil {
 		return nil, err
 	}
 
-	// Return the server record directly
 	return serverRecord, nil
 }
 
-// Publish publishes a server with flattened _meta extensions
-func (s *registryServiceImpl) Publish(req apiv0.ServerJSON) (*apiv0.ServerJSON, error) {
-	// Create a timeout context for the database operation
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+// GetServerByNameAndVersion retrieves a specific version of a server by server name and version
+func (s *registryServiceImpl) GetServerByNameAndVersion(ctx context.Context, serverName string, version string) (*apiv0.ServerResponse, error) {
+	serverRecord, err := s.db.GetServerByNameAndVersion(ctx, nil, serverName, version)
+	if err != nil {
+		return nil, err
+	}
 
+	return serverRecord, nil
+}
+
+// GetAllVersionsByServerName retrieves all versions of a server by server name
+func (s *registryServiceImpl) GetAllVersionsByServerName(ctx context.Context, serverName string) ([]*apiv0.ServerResponse, error) {
+	serverRecords, err := s.db.GetAllVersionsByServerName(ctx, nil, serverName)
+	if err != nil {
+		return nil, err
+	}
+
+	return serverRecords, nil
+}
+
+// CreateServer creates a new server version
+func (s *registryServiceImpl) CreateServer(ctx context.Context, req *apiv0.ServerJSON) (*apiv0.ServerResponse, error) {
+	// Wrap the entire operation in a transaction
+	return database.InTransactionT(ctx, s.db, func(ctx context.Context, tx pgx.Tx) (*apiv0.ServerResponse, error) {
+		return s.createServerInTransaction(ctx, tx, req)
+	})
+}
+
+// createServerInTransaction contains the actual CreateServer logic within a transaction
+func (s *registryServiceImpl) createServerInTransaction(ctx context.Context, tx pgx.Tx, req *apiv0.ServerJSON) (*apiv0.ServerResponse, error) {
 	// Validate the request
-	if err := validators.ValidatePublishRequest(req, s.cfg); err != nil {
+	if err := validators.ValidatePublishRequest(ctx, *req, s.cfg); err != nil {
 		return nil, err
 	}
 
 	publishTime := time.Now()
-	serverJSON := req
+	serverJSON := *req
 
-	// Check for duplicate remote URLs
-	if err := s.validateNoDuplicateRemoteURLs(ctx, serverJSON); err != nil {
+	// Acquire advisory lock to prevent concurrent publishes of the same server
+	if err := s.db.AcquirePublishLock(ctx, tx, serverJSON.Name); err != nil {
 		return nil, err
 	}
 
-	filter := &database.ServerFilter{Name: &serverJSON.Name}
-	existingServerVersions, _, err := s.db.List(ctx, filter, "", maxServerVersionsPerServer)
-	if err != nil && !errors.Is(err, database.ErrNotFound) {
+	// Check for duplicate remote URLs
+	if err := s.validateNoDuplicateRemoteURLs(ctx, tx, serverJSON); err != nil {
 		return nil, err
 	}
 
 	// Check we haven't exceeded the maximum versions allowed for a server
-	if len(existingServerVersions) >= maxServerVersionsPerServer {
+	versionCount, err := s.db.CountServerVersions(ctx, tx, serverJSON.Name)
+	if err != nil && !errors.Is(err, database.ErrNotFound) {
+		return nil, err
+	}
+	if versionCount >= maxServerVersionsPerServer {
 		return nil, database.ErrMaxServersReached
 	}
 
 	// Check this isn't a duplicate version
-	for _, server := range existingServerVersions {
-		existingVersion := server.Version
-		if existingVersion == serverJSON.Version {
-			return nil, database.ErrInvalidVersion
-		}
+	versionExists, err := s.db.CheckVersionExists(ctx, tx, serverJSON.Name, serverJSON.Version)
+	if err != nil {
+		return nil, err
+	}
+	if versionExists {
+		return nil, database.ErrInvalidVersion
+	}
+
+	// Get current latest version to determine if new version should be latest
+	currentLatest, err := s.db.GetCurrentLatestVersion(ctx, tx, serverJSON.Name)
+	if err != nil && !errors.Is(err, database.ErrNotFound) {
+		return nil, err
 	}
 
 	// Determine if this version should be marked as latest
-	existingLatest := s.getCurrentLatestVersion(existingServerVersions)
 	isNewLatest := true
-	if existingLatest != nil {
+	if currentLatest != nil {
 		var existingPublishedAt time.Time
-		if existingLatest.Meta != nil && existingLatest.Meta.Official != nil {
-			existingPublishedAt = existingLatest.Meta.Official.PublishedAt
+		if currentLatest.Meta.Official != nil {
+			existingPublishedAt = currentLatest.Meta.Official.PublishedAt
 		}
 		isNewLatest = CompareVersions(
 			serverJSON.Version,
-			existingLatest.Version,
+			currentLatest.Server.Version,
 			publishTime,
 			existingPublishedAt,
 		) > 0
 	}
 
-	// Create complete server with metadata
-	server := serverJSON // Copy the input
-
-	// Initialize meta if not present
-	if server.Meta == nil {
-		server.Meta = &apiv0.ServerMeta{}
+	// Unmark old latest version if needed
+	if isNewLatest && currentLatest != nil {
+		if err := s.db.UnmarkAsLatest(ctx, tx, serverJSON.Name); err != nil {
+			return nil, err
+		}
 	}
 
-	// Set registry metadata
-	server.Meta.Official = &apiv0.RegistryExtensions{
-		ID:          uuid.New().String(),
+	// Create metadata for the new server
+	officialMeta := &apiv0.RegistryExtensions{
+		Status:      model.StatusActive, /* New versions are active by default */
 		PublishedAt: publishTime,
 		UpdatedAt:   publishTime,
 		IsLatest:    isNewLatest,
 	}
 
-	// Create server in database
-	serverRecord, err := s.db.CreateServer(ctx, &server)
-	if err != nil {
-		return nil, err
-	}
-
-	// Mark previous latest as no longer latest
-	if isNewLatest && existingLatest != nil {
-		var existingLatestID string
-		if existingLatest.Meta != nil && existingLatest.Meta.Official != nil {
-			existingLatestID = existingLatest.Meta.Official.ID
-		}
-		if existingLatestID != "" {
-			// Update the existing server to set is_latest = false
-			existingLatest.Meta.Official.IsLatest = false
-			existingLatest.Meta.Official.UpdatedAt = time.Now()
-			if _, err := s.db.UpdateServer(ctx, existingLatestID, existingLatest); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// Return the server record directly
-	return serverRecord, nil
+	// Insert new server version
+	return s.db.CreateServer(ctx, tx, &serverJSON, officialMeta)
 }
 
 // validateNoDuplicateRemoteURLs checks that no other server is using the same remote URLs
-func (s *registryServiceImpl) validateNoDuplicateRemoteURLs(ctx context.Context, serverDetail apiv0.ServerJSON) error {
+func (s *registryServiceImpl) validateNoDuplicateRemoteURLs(ctx context.Context, tx pgx.Tx, serverDetail apiv0.ServerJSON) error {
 	// Check each remote URL in the new server for conflicts
 	for _, remote := range serverDetail.Remotes {
 		// Use filter to find servers with this remote URL
 		filter := &database.ServerFilter{RemoteURL: &remote.URL}
 
-		conflictingServers, _, err := s.db.List(ctx, filter, "", 1000)
+		conflictingServers, _, err := s.db.ListServers(ctx, tx, filter, "", 1000)
 		if err != nil {
 			return fmt.Errorf("failed to check remote URL conflict: %w", err)
 		}
 
 		// Check if any conflicting server has a different name
 		for _, conflictingServer := range conflictingServers {
-			if conflictingServer.Name != serverDetail.Name {
-				return fmt.Errorf("remote URL %s is already used by server %s", remote.URL, conflictingServer.Name)
+			if conflictingServer.Server.Name != serverDetail.Name {
+				return fmt.Errorf("remote URL %s is already used by server %s", remote.URL, conflictingServer.Server.Name)
 			}
 		}
 	}
@@ -189,40 +185,83 @@ func (s *registryServiceImpl) validateNoDuplicateRemoteURLs(ctx context.Context,
 	return nil
 }
 
-// getCurrentLatestVersion finds the current latest version from existing server versions
-func (s *registryServiceImpl) getCurrentLatestVersion(existingServerVersions []*apiv0.ServerJSON) *apiv0.ServerJSON {
-	for _, server := range existingServerVersions {
-		if server.Meta != nil && server.Meta.Official != nil &&
-			server.Meta.Official.IsLatest {
-			return server
-		}
-	}
-	return nil
+// UpdateServer updates an existing server with new details
+func (s *registryServiceImpl) UpdateServer(ctx context.Context, serverName, version string, req *apiv0.ServerJSON, newStatus *string) (*apiv0.ServerResponse, error) {
+	// Wrap the entire operation in a transaction
+	return database.InTransactionT(ctx, s.db, func(ctx context.Context, tx pgx.Tx) (*apiv0.ServerResponse, error) {
+		return s.updateServerInTransaction(ctx, tx, serverName, version, req, newStatus)
+	})
 }
 
-// EditServer updates an existing server with new details (admin operation)
-func (s *registryServiceImpl) EditServer(id string, req apiv0.ServerJSON) (*apiv0.ServerJSON, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Validate the request
-	if err := validators.ValidatePublishRequest(req, s.cfg); err != nil {
-		return nil, err
-	}
-
-	serverJSON := req
-
-	// Check for duplicate remote URLs
-	if err := s.validateNoDuplicateRemoteURLs(ctx, serverJSON); err != nil {
-		return nil, err
-	}
-
-	// Update server in database
-	serverRecord, err := s.db.UpdateServer(ctx, id, &serverJSON)
+// updateServerInTransaction contains the actual UpdateServer logic within a transaction
+func (s *registryServiceImpl) updateServerInTransaction(ctx context.Context, tx pgx.Tx, serverName, version string, req *apiv0.ServerJSON, newStatus *string) (*apiv0.ServerResponse, error) {
+	// Get current server to check if it's deleted or being deleted
+	currentServer, err := s.db.GetServerByNameAndVersion(ctx, tx, serverName, version)
 	if err != nil {
 		return nil, err
 	}
 
-	// Return the server record directly
-	return serverRecord, nil
+	// Skip registry validation if:
+	// 1. Server is currently deleted, OR
+	// 2. Server is being set to deleted status
+	currentlyDeleted := currentServer.Meta.Official != nil && currentServer.Meta.Official.Status == model.StatusDeleted
+	beingDeleted := newStatus != nil && *newStatus == string(model.StatusDeleted)
+	skipRegistryValidation := currentlyDeleted || beingDeleted
+
+	// Validate the request, potentially skipping registry validation for deleted servers
+	if err := s.validateUpdateRequest(ctx, *req, skipRegistryValidation); err != nil {
+		return nil, err
+	}
+
+	// Acquire advisory lock to prevent concurrent edits of servers with same name
+	if err := s.db.AcquirePublishLock(ctx, tx, serverName); err != nil {
+		return nil, err
+	}
+
+	// Merge the request with the current server, preserving metadata
+	updatedServer := *req
+
+	// Check for duplicate remote URLs using the updated server
+	if err := s.validateNoDuplicateRemoteURLs(ctx, tx, updatedServer); err != nil {
+		return nil, err
+	}
+
+	// Update server in database
+	updatedServerResponse, err := s.db.UpdateServer(ctx, tx, serverName, version, &updatedServer)
+	if err != nil {
+		return nil, err
+	}
+
+	// Handle status change if provided
+	if newStatus != nil {
+		updatedWithStatus, err := s.db.SetServerStatus(ctx, tx, serverName, version, *newStatus)
+		if err != nil {
+			return nil, err
+		}
+		return updatedWithStatus, nil
+	}
+
+	return updatedServerResponse, nil
+}
+
+// validateUpdateRequest validates an update request with optional registry validation skipping
+func (s *registryServiceImpl) validateUpdateRequest(ctx context.Context, req apiv0.ServerJSON, skipRegistryValidation bool) error {
+	// Always validate the server JSON structure
+	if err := validators.ValidateServerJSON(&req); err != nil {
+		return err
+	}
+
+	// Skip registry validation if requested (for deleted servers)
+	if skipRegistryValidation || !s.cfg.EnableRegistryValidation {
+		return nil
+	}
+
+	// Perform registry validation for all packages
+	for i, pkg := range req.Packages {
+		if err := validators.ValidatePackage(ctx, pkg, req.Name); err != nil {
+			return fmt.Errorf("registry validation failed for package %d (%s): %w", i, pkg.Identifier, err)
+		}
+	}
+
+	return nil
 }

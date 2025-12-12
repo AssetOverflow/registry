@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	apiv0 "github.com/modelcontextprotocol/registry/pkg/api/v0"
+	"github.com/modelcontextprotocol/registry/pkg/model"
 )
 
 func PublishCommand(args []string) error {
@@ -35,6 +36,17 @@ func PublishCommand(args []string) error {
 	var serverJSON apiv0.ServerJSON
 	if err := json.Unmarshal(serverData, &serverJSON); err != nil {
 		return fmt.Errorf("invalid server.json: %w", err)
+	}
+
+	// Check for deprecated schema and recommend migration
+	// Allow empty schema (will use default) but reject old schemas
+	if serverJSON.Schema != "" && !strings.Contains(serverJSON.Schema, model.CurrentSchemaVersion) {
+		return fmt.Errorf(`deprecated schema detected: %s.
+
+Migrate to the current schema format for new servers.
+
+📋 Migration checklist: https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/server-json/CHANGELOG.md#migration-checklist-for-publishers
+📖 Full changelog with examples: https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/server-json/CHANGELOG.md`, serverJSON.Schema)
 	}
 
 	// Load saved token
@@ -71,14 +83,12 @@ func PublishCommand(args []string) error {
 	}
 
 	_, _ = fmt.Fprintln(os.Stdout, "✓ Successfully published")
-	if serverID := response.GetID(); serverID != "" {
-		_, _ = fmt.Fprintf(os.Stdout, "✓ Server Id %s", serverID)
-	}
+	_, _ = fmt.Fprintf(os.Stdout, "✓ Server %s version %s\n", response.Server.Name, response.Server.Version)
 
 	return nil
 }
 
-func publishToRegistry(registryURL string, serverData []byte, token string) (*apiv0.ServerJSON, error) {
+func publishToRegistry(registryURL string, serverData []byte, token string) (*apiv0.ServerResponse, error) {
 	// Parse the server JSON data
 	var serverJSON apiv0.ServerJSON
 	err := json.Unmarshal(serverData, &serverJSON)
@@ -123,9 +133,10 @@ func publishToRegistry(registryURL string, serverData []byte, token string) (*ap
 		return nil, fmt.Errorf("server returned status %d: %s", resp.StatusCode, body)
 	}
 
-	if err := json.Unmarshal(body, &serverJSON); err != nil {
+	var serverResponse apiv0.ServerResponse
+	if err := json.Unmarshal(body, &serverResponse); err != nil {
 		return nil, err
 	}
 
-	return &serverJSON, nil
+	return &serverResponse, nil
 }
